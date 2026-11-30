@@ -1,0 +1,35 @@
+# ---- 版本控制 / IDE ----
+.git
+.gitignore
+.idea
+.vscode
+.claude
+
+# ---- Python 虚拟环境与缓存 ----
+.venv
+venv
+__pycache__
+*.py[cod]
+*.egg-info
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# ---- 本地运行时数据（不进入镜像）----
+data
+*.db
+*.sqlite
+*.sqlite3
+logs
+*.log
+
+# ---- 密钥 ----
+.env
+.env.*
+!.env.example
+
+# ---- 开发/评估产物 ----
+tests
+docs
+evaluation
+report-outputs

@@ -1,0 +1,17 @@
+# 默认：自动识别文本文件，提交时统一转 LF
+* text=auto
+
+# 这些文件在 Windows 上也必须保持 LF，否则 Linux/Docker 执行报错
+*.sh        text eol=lf
+Dockerfile  text eol=lf
+*.yml       text eol=lf
+*.yaml      text eol=lf
+*.env       text eol=lf
+.env.*      text eol=lf
+*.conf      text eol=lf
+
+# 二进制文件不要做换行转换
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff2 binary

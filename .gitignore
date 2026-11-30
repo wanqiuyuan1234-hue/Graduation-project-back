@@ -40,3 +40,9 @@ logs/
 # ---- 操作系统 ----
 .DS_Store
 Thumbs.db
+
+
+# ---- ppt ----
+report-outputs/
+.tmp-test/
+.claude/
