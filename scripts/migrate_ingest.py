@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sqlalchemy import select, text
 
 from app.config import settings
-from app.database import SessionLocal, engine
+from app.database import Base, SessionLocal, engine
 from app.models import Chunk, CodeFile, RepoJob
 from app.services.indexing.embedder import get_chroma_client, get_or_create_collection
 
@@ -130,6 +130,9 @@ def _backfill_chroma() -> None:
 
 
 def main() -> None:
+    # 首次部署时数据库是空的：先按 ORM 建齐基础表（checkfirst，可重复执行），
+    # 否则下面的 repo.url 重复检查会因 relation "repo" does not exist 直接失败。
+    Base.metadata.create_all(bind=engine)
     if not _check_duplicate_urls():
         sys.exit(1)
     _create_schema()
