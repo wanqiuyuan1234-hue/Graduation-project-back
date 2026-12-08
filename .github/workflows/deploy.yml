@@ -60,16 +60,48 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure SSH
+      - name: Check deploy variables & configure SSH
         env:
+          SSH_HOST: ${{ vars.SSH_HOST }}
+          SSH_PORT: ${{ vars.SSH_PORT }}
+          SSH_USER: ${{ vars.SSH_USER }}
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
           SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
         run: |
+          fail=0
+          for v in SSH_HOST SSH_PORT SSH_USER SSH_PRIVATE_KEY SSH_KNOWN_HOSTS; do
+            if [ -z "${!v}" ]; then
+              echo "::error::$v 未配置（检查仓库 Settings → Secrets and variables → Actions）"
+              fail=1
+            fi
+          done
+          [ "$fail" = 0 ] || exit 1
           install -m 700 -d ~/.ssh
           printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
+          ssh-keygen -y -f ~/.ssh/id_ed25519 >/dev/null 2>&1 \
+            || { echo "::error::SSH_PRIVATE_KEY 不是合法私钥（检查是否缺 BEGIN/END 行或含 CRLF）"; exit 1; }
           printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
+
+      - name: Sync compose and nginx config
+        env:
+          SSH_HOST: ${{ vars.SSH_HOST }}
+          SSH_PORT: ${{ vars.SSH_PORT }}
+          SSH_USER: ${{ vars.SSH_USER }}
+        run: |
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -p "$SSH_PORT" \
+            -i ~/.ssh/id_ed25519 "$SSH_USER@$SSH_HOST" \
+            "mkdir -p /opt/coderag/proxy && cp -f /opt/coderag/docker-compose.yml /opt/coderag/docker-compose.yml.bak 2>/dev/null || true"
+          scp -o BatchMode=yes -o StrictHostKeyChecking=yes -P "$SSH_PORT" \
+            -i ~/.ssh/id_ed25519 deploy/docker-compose.yml \
+            "$SSH_USER@$SSH_HOST:/opt/coderag/docker-compose.yml"
+          scp -o BatchMode=yes -o StrictHostKeyChecking=yes -P "$SSH_PORT" \
+            -i ~/.ssh/id_ed25519 deploy/nginx/default.conf \
+            "$SSH_USER@$SSH_HOST:/opt/coderag/proxy/default.conf"
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -p "$SSH_PORT" \
+            -i ~/.ssh/id_ed25519 "$SSH_USER@$SSH_HOST" \
+            "test -s /opt/coderag/docker-compose.yml && test -s /opt/coderag/proxy/default.conf"
 
       - name: Run remote deploy script
         env:
