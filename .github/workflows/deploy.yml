@@ -109,6 +109,14 @@ jobs:
           SSH_PORT: ${{ vars.SSH_PORT }}
           SSH_USER: ${{ vars.SSH_USER }}
         run: |
+          set -euo pipefail
+          # 先本地语法校验，避免把写坏的脚本喂给远端 bash
+          bash -n deploy/deploy.sh
+          echo "部署镜像 tag：${{ github.sha }}"
+          # 脚本文本通过 stdin 传给远端 bash（即 `bash -s` 的 stdin 就是脚本本身）。
+          # 因此 deploy.sh 内任何读 stdin 的子进程（如 docker compose run）都会吞掉
+          # 剩余脚本文本，让 bash 提前 EOF 并以 0 退出（CI 变绿但服务器没更新）。
+          # deploy.sh 已对这类命令统一加 `-T` / `</dev/null`，并带"未执行到结尾即失败"的哨兵。
           ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -p "$SSH_PORT" \
             -i ~/.ssh/id_ed25519 "$SSH_USER@$SSH_HOST" \
             "IMAGE_TAG=${{ github.sha }} bash -s" < deploy/deploy.sh
