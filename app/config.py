@@ -53,6 +53,19 @@ class Settings(BaseSettings):
     # embedding 批大小，控制单次内存占用
     embed_batch_size: int = 16
 
+    # ---- 多语言索引 ----
+    # 启用的语言（逗号分隔）；改成 java 即整体回退到单语言
+    index_languages: str = "java,python"
+    # 扫描时剪枝的目录名（逗号分隔，大小写不敏感）
+    index_exclude_dirs: str = (
+        ".git,node_modules,.venv,venv,env,__pycache__,.mypy_cache,"
+        ".pytest_cache,.ruff_cache,build,dist,.tox,site-packages,.idea,.gradle,target"
+    )
+    # 是否索引 .pyi 存根文件（与实现重复，默认关闭）
+    index_python_stubs: bool = False
+    # 是否产出 fixed 基线切片（评测需要 True；纯生产可关闭以省一半向量）
+    index_fixed_baseline: bool = True
+
     # ---- 对话检索（向量 + 标识符关键词 RRF 融合，不重排）----
     retrieval_candidate_k: int = 30
     retrieval_top_k: int = 6
@@ -81,6 +94,21 @@ class Settings(BaseSettings):
     def cors_origin_list(self) -> list[str]:
         """把逗号分隔的跨域白名单拆成列表。"""
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def enabled_languages(self) -> list[str]:
+        """把逗号分隔的语言配置规范化（小写、去空、去重）。"""
+        names = [n.strip().lower() for n in self.index_languages.split(",") if n.strip()]
+        return list(dict.fromkeys(names))
+
+    @property
+    def exclude_dir_names(self) -> set[str]:
+        """扫描剪枝的目录名集合（小写）。"""
+        return {
+            name.strip().lower()
+            for name in self.index_exclude_dirs.split(",")
+            if name.strip()
+        }
 
     @property
     def llm_configured(self) -> bool:

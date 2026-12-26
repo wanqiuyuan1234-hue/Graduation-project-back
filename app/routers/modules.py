@@ -19,6 +19,7 @@ from app.schemas.module import (
     ModulePage,
     ModuleParameterOut,
 )
+from app.services.chunk_types import MODULE_CHUNK_TYPES
 from app.services.module_view import (
     build_ast_path,
     build_summary,
@@ -31,7 +32,6 @@ from app.services.module_view import (
 
 router = APIRouter(prefix="/api", tags=["modules"])
 
-MODULE_CHUNK_TYPES = ("class", "interface", "enum")
 _COMPLEXITY_RANK = {"high": 2, "medium": 1, "low": 0}
 
 
@@ -84,7 +84,7 @@ def _subtree_sizes(rows: list[tuple[int, int | None]]) -> dict[int, int]:
 def list_modules(
     repo_id: int | None = Query(None, description="仓库 id；不传则跨仓库"),
     chunk_type: str | None = Query(
-        None, pattern="^(class|interface|enum)$", description="类型过滤"
+        None, pattern="^(class|interface|enum|module)$", description="类型过滤"
     ),
     language: str | None = Query(None, description="按语言过滤，如 java"),
     keyword: str | None = Query(None, description="按名称/路径/签名模糊匹配"),
@@ -156,8 +156,16 @@ def list_modules(
                     chunk.start_line,
                     chunk.end_line,
                 ),
-                tags=derive_tags(code_file.path, chunk.signature, chunk.chunk_type),
-                complexity=estimate_complexity(chunk.content or "", line_count),
+                tags=derive_tags(
+                    code_file.path,
+                    chunk.signature,
+                    chunk.chunk_type,
+                    language=code_file.language,
+                    content=chunk.content,
+                ),
+                complexity=estimate_complexity(
+                    chunk.content or "", line_count, code_file.language
+                ),
                 ast_path=build_ast_path(
                     code_file.path, _parent_name_chain(chunk.id, info)
                 ),
@@ -222,8 +230,16 @@ def get_module(module_id: int, db: Session = Depends(get_db)):
         summary=build_summary(
             chunk.signature, chunk.chunk_type, chunk.name, chunk.start_line, chunk.end_line
         ),
-        tags=derive_tags(code_file.path, chunk.signature, chunk.chunk_type),
-        complexity=estimate_complexity(chunk.content or "", line_count),
+        tags=derive_tags(
+            code_file.path,
+            chunk.signature,
+            chunk.chunk_type,
+            language=code_file.language,
+            content=chunk.content,
+        ),
+        complexity=estimate_complexity(
+            chunk.content or "", line_count, code_file.language
+        ),
         ast_path=build_ast_path(code_file.path, _parent_name_chain(chunk.id, info)),
         indexed_at=chunk.indexed_at,
     )
@@ -251,12 +267,26 @@ def get_module(module_id: int, db: Session = Depends(get_db)):
         for row in descendants
     ]
 
-    # 类型级切片本身没有参数；对 class/enum 退而取构造函数的参数（仍来自 signature）
-    parameters = parse_params(chunk.signature)
+    # 类型级切片本身没有参数：
+    # - module 切片不解析参数（signature 是 docstring），直接取 __init__；
+    # - class/enum 优先用自己的 signature（Java 取构造器之前先看自身，保持旧行为）；
+    # - Python 的构造语义在 __init__，取参数时去掉 self/cls。
+    parameters: list[dict] = []
+    if chunk.chunk_type != "module":
+        parameters = parse_params(chunk.signature, code_file.language)
     if not parameters:
         for row in descendants:
-            if row.chunk_type == "constructor":
-                parameters = parse_params(row.signature)
+            is_constructor = row.chunk_type == "constructor" or (
+                row.chunk_type == "method" and row.name == "__init__"
+            )
+            if is_constructor:
+                parameters = parse_params(row.signature, code_file.language)
+                if code_file.language == "python":
+                    parameters = [
+                        item
+                        for item in parameters
+                        if item.get("name") not in ("self", "cls")
+                    ]
                 break
 
     return ModuleDetailOut(

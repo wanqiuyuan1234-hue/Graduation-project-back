@@ -6,11 +6,11 @@ from typing import Any, Sequence
 
 from app.schemas.chat import SourceOut
 
-SYSTEM_PROMPT = """你是代码库问答助手。请严格依据提供的代码来源回答：
+SYSTEM_PROMPT = """你是多语言代码库问答助手。请严格依据提供的代码来源回答：
 1. 先给结论，再说明关键实现路径；不要整段复述源码。
 2. 涉及具体实现时给出行号，并用 [n] 标注引用的来源编号；n 必须落在来源范围内。
 3. 来源不足时直接说明“现有代码中没有找到相关实现”，不要编造。
-4. 用中文回答；类名、方法名、代码保持原文。"""
+4. 用中文回答；类型名、函数/方法名、代码保持原文，并遵守该语言的大小写与命名习惯。"""
 
 MAX_HISTORY_MESSAGES = 6
 MAX_HISTORY_CHARS = 800
@@ -24,8 +24,9 @@ def estimate_tokens(text: str) -> int:
 def format_source(source: SourceOut) -> str:
     """单个来源块，编号与 sources[].index 一致，也是回答中 [n] 的映射目标。"""
     name = f" {source.name}" if source.name else ""
+    lang = f" | lang: {source.language}" if source.language else ""
     return (
-        f"[{source.index}] repo: {source.repo_name} | file: {source.file_path}\n"
+        f"[{source.index}] repo: {source.repo_name} | file: {source.file_path}{lang}\n"
         f"    | type: {source.chunk_type}{name} | "
         f"lines: {source.start_line}-{source.end_line} | score: {source.score:.2f}\n"
         f"```{source.language or ''}\n{source.content}\n```"

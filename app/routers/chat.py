@@ -14,6 +14,7 @@ import re
 import time
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
@@ -143,7 +144,11 @@ def _prepare_turn(
     session, created = _get_or_create_session(db, payload)
     scope = _scope_for(session, payload, created)
     sources, debug = retrieve(
-        db, effective_query, repo_ids=scope, top_k=payload.top_k
+        db,
+        effective_query,
+        repo_ids=scope,
+        top_k=payload.top_k,
+        languages=payload.languages,
     )
     db.add(ChatMessage(session_id=session.id, role="user", content=payload.message))
     return session, sources, debug, "created" if created else "existing"
@@ -218,6 +223,7 @@ def retrieve_api(payload: RetrieveRequest, db: Session = Depends(get_db)):
         repo_ids=payload.repo_ids,
         top_k=payload.top_k,
         candidate_k=payload.candidate_k,
+        languages=payload.languages,
     )
     return RetrieveResponse(
         query=payload.query,
@@ -260,7 +266,9 @@ def _chat_complete(
         else:
             messages = build_messages(payload.message, sources, payload.history)
             try:
-                content, usage = asyncio.run(complete_chat(messages))
+                # 回到应用主事件循环执行，复用同一个 httpx client 的连接池；
+                # asyncio.run 会新建一次性事件循环，连接池与 keep-alive 全部作废
+                content, usage = anyio.from_thread.run(complete_chat, messages)
                 finish_reason = "stop"
             except LLMNotConfigured as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc

@@ -11,7 +11,11 @@ from pydantic import BaseModel
 
 
 class ModuleParameterOut(BaseModel):
-    """从 signature 解析出的方法参数（Java 无默认值语义）。"""
+    """从 signature 解析出的方法参数。
+
+    `required` 语义按语言：Java 无默认值概念，恒为 True；
+    Python 有默认值或为 `*args`/`**kwargs` 时为 False。
+    """
 
     name: str
     type: str

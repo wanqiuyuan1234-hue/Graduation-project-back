@@ -22,13 +22,13 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.models import Chunk, CodeFile, Repo
 from app.schemas.chat import RetrieveDebug, SourceOut
+from app.services.chunk_types import MODULE_CHUNK_TYPES
 from app.services.indexing.embedder import (
     get_chroma_client,
     get_embedder,
     get_or_create_collection,
 )
 
-MODULE_CHUNK_TYPES = ("class", "interface", "enum")
 RRF_K = 60
 
 # 超长切片处理阈值（字符）
@@ -39,13 +39,15 @@ TAIL_LINES = 40
 MAX_MEMBERS = 3
 
 IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
-# 只过滤英文虚词；代码标识符（Gson/TypeToken/json 等）一律保留
+# 只过滤英文虚词与 Python 里的固定形参名；代码标识符（Gson/TypeToken/json 等）一律保留
 STOPWORDS = {
     "the", "and", "for", "with", "this", "that", "what", "how", "why", "does",
     "did", "are", "was", "were", "from", "into", "can", "could", "should",
     "would", "you", "your", "our", "its", "has", "have", "had", "use", "using",
     "used", "about", "which", "when", "where", "there", "their", "them", "then",
     "than", "not", "but", "all", "any", "some", "will", "just", "like", "get",
+    # Python 固定形参：出现在问句里会命中几乎所有方法，噪声大于价值
+    "self", "cls", "args", "kwargs",
 }
 
 _collection: Any = None
@@ -86,7 +88,10 @@ def resolve_repo_ids(db: Session, repo_ids: list[int] | None) -> list[int]:
 
 
 def _vector_channel(
-    query: str, repo_ids: list[int], candidate_k: int
+    query: str,
+    repo_ids: list[int],
+    candidate_k: int,
+    languages: list[str] | None = None,
 ) -> list[tuple[int, float]]:
     """Chroma 向量召回，返回 (chunk_id, similarity) 列表。"""
     collection = get_collection()
@@ -100,8 +105,15 @@ def _vector_channel(
         "n_results": min(candidate_k, total),
         "include": ["metadatas", "distances"],
     }
+    conditions: list[dict] = []
     if repo_ids:
-        kwargs["where"] = {"repo_id": {"$in": repo_ids}}
+        conditions.append({"repo_id": {"$in": repo_ids}})
+    if languages:
+        conditions.append({"language": {"$in": languages}})
+    if len(conditions) == 1:
+        kwargs["where"] = conditions[0]
+    elif conditions:
+        kwargs["where"] = {"$and": conditions}
 
     result = collection.query(**kwargs)
     ids = (result.get("ids") or [[]])[0]
@@ -122,7 +134,11 @@ def _vector_channel(
 
 
 def _keyword_channel(
-    db: Session, identifiers: list[str], repo_ids: list[int], candidate_k: int
+    db: Session,
+    identifiers: list[str],
+    repo_ids: list[int],
+    candidate_k: int,
+    languages: list[str] | None = None,
 ) -> list[tuple[int, float]]:
     """PG 关键词召回：name 精确 > name/signature 子串 > content 子串。"""
     if not identifiers:
@@ -141,6 +157,8 @@ def _keyword_channel(
     )
     if repo_ids:
         stmt = stmt.where(CodeFile.repo_id.in_(repo_ids))
+    if languages:
+        stmt = stmt.where(CodeFile.language.in_(languages))
 
     scores: dict[int, float] = {}
     for chunk_id, name, signature in db.execute(stmt).all():
@@ -168,6 +186,8 @@ def _keyword_channel(
     )
     if repo_ids:
         content_stmt = content_stmt.where(CodeFile.repo_id.in_(repo_ids))
+    if languages:
+        content_stmt = content_stmt.where(CodeFile.language.in_(languages))
     for chunk_id in db.scalars(content_stmt).all():
         scores[chunk_id] = scores.get(chunk_id, 0.0) + 1.0
 
@@ -338,6 +358,7 @@ def retrieve(
     repo_ids: list[int] | None = None,
     top_k: int | None = None,
     candidate_k: int | None = None,
+    languages: list[str] | None = None,
 ) -> tuple[list[SourceOut], RetrieveDebug]:
     """执行混合检索，返回带编号、module_id 与截断后正文的来源列表。"""
     started = time.perf_counter()
@@ -352,9 +373,11 @@ def retrieve(
     if repo_ids is not None and not scope:
         return [], debug
 
-    vector_hits = _vector_channel(query, scope, candidate_k)
+    vector_hits = _vector_channel(query, scope, candidate_k, languages)
     identifiers = extract_identifiers(query)
-    keyword_hits = _keyword_channel(db, identifiers, scope, candidate_k)
+    keyword_hits = _keyword_channel(
+        db, identifiers, scope, candidate_k, languages
+    )
     debug.vector_hits = len(vector_hits)
     debug.keyword_hits = len(keyword_hits)
 

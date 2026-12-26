@@ -35,11 +35,16 @@ from sqlalchemy import delete, select
 from app.config import settings
 from app.database import SessionLocal
 from app.models import Chunk, CodeFile, Repo, RepoJob
-from app.services.indexing.chunker import ChunkData, chunk_java_file, walk_paths
+from app.services.indexing.chunker import ChunkData
 from app.services.indexing.embedder import (
     get_chroma_client,
     get_embedder,
     get_or_create_collection,
+)
+from app.services.indexing.languages import (
+    discover_files,
+    enabled_specs,
+    parse_file,
 )
 from app.services.indexing.persist import (
     get_or_create_repo,
@@ -65,6 +70,7 @@ class ParsedFile:
     """解析阶段的内存中间结果（写库前不触碰数据库）。"""
 
     rel_path: str
+    language: str
     parse_ok: bool
     chunks: list[ChunkData]
 
@@ -116,17 +122,19 @@ def _checkpoint(job_id: int, started_at: float) -> None:
 
 
 def _dir_size_mb(root: Path) -> float:
-    """统计仓库体积（排除 .git），单位 MB。"""
+    """统计仓库体积（排除 .git 与剪枝目录），单位 MB。
+
+    与文件扫描用同一份剪枝名单：否则带 .venv / node_modules 的仓库会先被体积上限误杀。
+    """
+    excluded = settings.exclude_dir_names | {".git"}
     total = 0
-    for path in root.rglob("*"):
-        if not path.is_file():
-            continue
-        try:
-            if ".git" in path.relative_to(root).parts:
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d.lower() not in excluded]
+        for name in filenames:
+            try:
+                total += (Path(dirpath) / name).stat().st_size
+            except OSError:
                 continue
-            total += path.stat().st_size
-        except OSError:
-            continue
     return total / (1024 * 1024)
 
 
@@ -306,50 +314,77 @@ def run_ingest_job(job_id: int) -> None:
                 f"仓库体积 {size_mb:.1f}MB 超过上限 {settings.max_repo_size_mb}MB"
             )
 
-        files = walk_paths(str(staging), ".java")
-        if not files:
-            raise IngestError("仓库中未找到 .java 文件")
-        if len(files) > settings.max_repo_files:
+        specs = enabled_specs()
+        sources = discover_files(staging, specs, settings.exclude_dir_names)
+        if not sources:
+            languages = "、".join(spec.name for spec in specs)
+            raise IngestError(f"仓库中未找到可索引的源文件（已启用语言：{languages}）")
+        if len(sources) > settings.max_repo_files:
             raise IngestError(
-                f"文件数 {len(files)} 超过上限 {settings.max_repo_files}"
+                f"文件数 {len(sources)} 超过上限 {settings.max_repo_files}"
+                "（可通过 INDEX_EXCLUDE_DIRS 排除无关目录）"
             )
+
+        by_language: dict[str, int] = {}
+        for item in sources:
+            by_language[item.language] = by_language.get(item.language, 0) + 1
+        language_summary = " / ".join(
+            f"{name} {count}" for name, count in sorted(by_language.items())
+        )
 
         update_job(
             job_id,
             phase="parsing",
             progress=10,
-            total_files=len(files),
-            message=f"正在解析 {len(files)} 个文件",
+            total_files=len(sources),
+            message=f"正在解析 {len(sources)} 个文件（{language_summary}）",
         )
         phase = "parsing"
 
         # ---- 阶段 2：解析（纯内存，失败不影响已有数据）----
+        spec_map = {spec.name: spec for spec in specs}
         parsed: list[ParsedFile] = []
         total_chunks = 0
-        for idx, path in enumerate(files, start=1):
+        for idx, source_file in enumerate(sources, start=1):
             _checkpoint(job_id, started_at)
-            rel_path = str(Path(path).relative_to(staging)).replace("\\", "/")
+            rel_path = source_file.rel_path
             try:
-                source = Path(path).read_text(encoding="utf-8", errors="replace")
+                source = Path(source_file.abs_path).read_text(
+                    encoding="utf-8", errors="replace"
+                )
             except OSError as exc:
                 raise IngestError(f"读取文件失败：{rel_path}（{exc}）") from exc
 
-            ast_chunks, fixed_chunks, parse_ok = chunk_java_file(path, source)
-            chunks = ast_chunks + fixed_chunks
+            ast_chunks, fixed_chunks, parse_ok = parse_file(
+                spec_map[source_file.language],
+                source_file.abs_path,
+                rel_path,
+                source,
+            )
+            chunks = ast_chunks
+            if settings.index_fixed_baseline:
+                chunks = ast_chunks + fixed_chunks
             total_chunks += len(chunks)
             if total_chunks > settings.max_repo_chunks:
                 raise IngestError(
                     f"切片数超过上限 {settings.max_repo_chunks}，已终止（未写入任何数据）"
                 )
-            parsed.append(ParsedFile(rel_path=rel_path, parse_ok=parse_ok, chunks=chunks))
+            parsed.append(
+                ParsedFile(
+                    rel_path=rel_path,
+                    language=source_file.language,
+                    parse_ok=parse_ok,
+                    chunks=chunks,
+                )
+            )
 
-            if idx % 10 == 0 or idx == len(files):
+            if idx % 10 == 0 or idx == len(sources):
                 update_job(
                     job_id,
                     processed_files=idx,
-                    progress=10 + int(50 * idx / len(files)),
+                    progress=10 + int(50 * idx / len(sources)),
                     total_chunks=total_chunks,
-                    message=f"正在解析 {idx}/{len(files)} 个文件",
+                    message=f"正在解析 {idx}/{len(sources)} 个文件",
                 )
 
         # 解析全部通过后替换源码目录，避免失败时丢掉旧副本
@@ -369,7 +404,7 @@ def run_ingest_job(job_id: int) -> None:
         # ---- 阶段 3：写库（单事务：删旧 + 插新）----
         _checkpoint(job_id, started_at)
         wrote = True
-        pending: list[tuple[int, int, str, ChunkData]] = []
+        pending: list[tuple[int, int, str, str, ChunkData]] = []
         db = SessionLocal()
         try:
             old_files = list(
@@ -385,12 +420,14 @@ def run_ingest_job(job_id: int) -> None:
             done_files = 0
             for item in parsed:
                 file_row = save_code_file(
-                    db, repo_id, item.rel_path, "java", item.parse_ok
+                    db, repo_id, item.rel_path, item.language, item.parse_ok
                 )
                 parent_map: dict[str, int] = {}
                 for chunk in item.chunks:
                     row = save_chunk(db, file_row.id, chunk, parent_map)
-                    pending.append((row.id, file_row.id, item.rel_path, chunk))
+                    pending.append(
+                        (row.id, file_row.id, item.rel_path, item.language, chunk)
+                    )
                 done_files += 1
                 if done_files % 20 == 0:
                     update_job(
@@ -427,16 +464,18 @@ def run_ingest_job(job_id: int) -> None:
         for offset in range(0, len(pending), CHROMA_ADD_BATCH):
             _checkpoint(job_id, started_at)
             batch = pending[offset : offset + CHROMA_ADD_BATCH]
-            documents = [chunk.enriched_text for _, _, _, chunk in batch]
+            documents = [chunk.enriched_text for *_, chunk in batch]
             vectors = embedder.encode(
                 documents, batch_size=settings.embed_batch_size
             )
             metadatas = [
-                _build_metadata(chunk, rel_path, repo_id, file_id, chunk_id)
-                for chunk_id, file_id, rel_path, chunk in batch
+                _build_metadata(
+                    chunk, rel_path, language, repo_id, file_id, chunk_id
+                )
+                for chunk_id, file_id, rel_path, language, chunk in batch
             ]
             collection.add(
-                ids=[str(chunk_id) for chunk_id, _, _, _ in batch],
+                ids=[str(chunk_id) for chunk_id, *_ in batch],
                 documents=documents,
                 embeddings=vectors,
                 metadatas=metadatas,
@@ -462,7 +501,7 @@ def run_ingest_job(job_id: int) -> None:
                 job.progress = 100
                 job.processed_files = len(parsed)
                 job.processed_chunks = len(pending)
-                job.total_files = len(files)
+                job.total_files = len(sources)
                 job.total_chunks = len(pending)
                 job.message = "入库完成"
                 job.finished_at = _now()
@@ -509,7 +548,12 @@ def _remove_dir(path: Path | None) -> None:
 
 
 def _build_metadata(
-    chunk: ChunkData, rel_path: str, repo_id: int, file_id: int, chunk_id: int
+    chunk: ChunkData,
+    rel_path: str,
+    language: str,
+    repo_id: int,
+    file_id: int,
+    chunk_id: int,
 ) -> dict:
     meta: dict = {
         "chunk_id": int(chunk_id),
@@ -520,12 +564,17 @@ def _build_metadata(
         "strategy": chunk.strategy,
         "start_line": int(chunk.start_line),
         "end_line": int(chunk.end_line),
-        "language": "java",
+        "language": language,
     }
     if chunk.name:
         meta["name"] = chunk.name
     if chunk.signature:
         meta["signature"] = chunk.signature
+    # Python 的 module 切片额外记录模块路径与所属容器，便于检索过滤与前端展示
+    if chunk.chunk_type == "module" and chunk.name:
+        meta["module_path"] = chunk.name
+    if chunk.owner_name:
+        meta["owner_name"] = chunk.owner_name
     return meta
 
 

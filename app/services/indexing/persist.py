@@ -42,9 +42,13 @@ def clear_repo(db: Session, repo_id: int, collection) -> None:
 
 
 def save_code_file(
-    db: Session, repo_id: int, path: str, language: str = "java", parse_ok: bool = True
+    db: Session, repo_id: int, path: str, language: str, parse_ok: bool = True
 ) -> CodeFile:
-    """写入源文件记录，flush 以获得自增 id。"""
+    """写入源文件记录，flush 以获得自增 id。
+
+    language 必须由调用方显式传入（来自语言注册表），不设默认值，
+    避免再次退化成"所有文件都是 java"。
+    """
     row = CodeFile(repo_id=repo_id, path=path, language=language, parse_ok=parse_ok)
     db.add(row)
     db.flush()

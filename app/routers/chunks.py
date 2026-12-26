@@ -20,11 +20,10 @@ from app.schemas.chunk import (
     LanguageStatsOut,
     RepoOut,
 )
+from app.services.chunk_types import MODULE_CHUNK_TYPES
 from app.services.module_view import read_git_branch
 
 router = APIRouter(prefix="/api", tags=["chunks"])
-
-MODULE_CHUNK_TYPES = ("class", "interface", "enum")
 
 # 语言统计：文件数 / 模块数 / 切片数三个维度一次返回。
 # 语言取 code_file.language（chunk.metadata 全为 NULL，Chroma 不在 API 进程内加载）。
@@ -36,7 +35,7 @@ _LANGUAGE_STATS_SQL = text(
       COUNT(DISTINCT cf.id)                        AS file_count,
       COUNT(*) FILTER (
         WHERE ch.strategy = 'ast'
-          AND ch.chunk_type IN ('class', 'interface', 'enum')
+          AND ch.chunk_type IN ('class', 'interface', 'enum', 'module')
       )                                            AS module_count,
       COUNT(ch.id)                                 AS chunk_count
     FROM code_file cf

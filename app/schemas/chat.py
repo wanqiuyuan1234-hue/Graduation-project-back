@@ -30,6 +30,9 @@ class SourceOut(BaseModel):
 class RetrieveRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2000)
     repo_ids: list[int] | None = Field(default=None, description="为空表示全部已入库仓库")
+    languages: list[str] | None = Field(
+        default=None, description="按语言过滤（如 ['python']）；为空表示不过滤"
+    )
     top_k: int | None = Field(default=None, ge=1, le=10)
     candidate_k: int | None = Field(default=None, ge=5, le=100)
 
@@ -60,6 +63,9 @@ class ChatHistoryItem(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     repo_ids: list[int] | None = None
+    languages: list[str] | None = Field(
+        default=None, description="按语言过滤（如 ['python']）；为空表示不过滤"
+    )
     session_id: int | None = None
     history: list[ChatHistoryItem] = Field(default_factory=list)
     top_k: int | None = Field(default=None, ge=1, le=10)
